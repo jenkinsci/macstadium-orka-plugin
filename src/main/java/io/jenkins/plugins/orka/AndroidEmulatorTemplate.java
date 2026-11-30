@@ -7,7 +7,9 @@ import hudson.RelativePath;
 import hudson.Util;
 import hudson.model.AbstractDescribableImpl;
 import hudson.model.Descriptor;
+import hudson.util.FormValidation;
 import hudson.util.ListBoxModel;
+import io.jenkins.plugins.orka.helpers.FormValidator;
 import io.jenkins.plugins.orka.helpers.OrkaClientFactory;
 import io.jenkins.plugins.orka.helpers.OrkaInfoHelper;
 
@@ -37,10 +39,12 @@ public class AndroidEmulatorTemplate extends AbstractDescribableImpl<AndroidEmul
     @Extension
     public static final class DescriptorImpl extends Descriptor<AndroidEmulatorTemplate> {
         private OrkaInfoHelper infoHelper = new OrkaInfoHelper(new OrkaClientFactory());
+        private FormValidator formValidator = new FormValidator(new OrkaClientFactory());
 
         @VisibleForTesting
         void setClientFactory(OrkaClientFactory clientFactory) {
             this.infoHelper = new OrkaInfoHelper(clientFactory);
+            this.formValidator = new FormValidator(clientFactory);
         }
 
         @Override
@@ -56,6 +60,17 @@ public class AndroidEmulatorTemplate extends AbstractDescribableImpl<AndroidEmul
 
             Jenkins.get().checkPermission(Jenkins.ADMINISTER);
             return this.infoHelper.doFillEmulatorConfigItems(endpoint, credentialsId,
+                    Boolean.TRUE.equals(useJenkinsProxySettings), Boolean.TRUE.equals(ignoreSSLErrors));
+        }
+
+        @POST
+        public FormValidation doCheckConfig(@QueryParameter String value,
+                @QueryParameter @RelativePath("../..") String endpoint,
+                @QueryParameter @RelativePath("../..") String credentialsId,
+                @QueryParameter @RelativePath("../..") Boolean useJenkinsProxySettings,
+                @QueryParameter @RelativePath("../..") Boolean ignoreSSLErrors) {
+
+            return this.formValidator.doCheckEmulatorConfig(value, endpoint, credentialsId,
                     Boolean.TRUE.equals(useJenkinsProxySettings), Boolean.TRUE.equals(ignoreSSLErrors));
         }
     }

@@ -1,6 +1,7 @@
 package io.jenkins.plugins.orka.helpers;
 
 import hudson.util.FormValidation;
+import io.jenkins.plugins.orka.client.EmulatorConfigResponse;
 import io.jenkins.plugins.orka.client.HealthCheckResponse;
 import io.jenkins.plugins.orka.client.NodeResponse;
 import io.jenkins.plugins.orka.client.OrkaClient;
@@ -206,6 +207,35 @@ public class FormValidator {
             return FormValidation.ok();
         }
         return FormValidation.validatePositiveInteger(emulatorDeployTimeout);
+    }
+
+    // The emulator config can only be picked from the cluster's list, and the dropdown selects the first config
+    // without validating again. A blank value is an error only when there is nothing to pick, so say why.
+    public FormValidation doCheckEmulatorConfig(String config, String endpoint, String credentialsId,
+            boolean useJenkinsProxySettings, boolean ignoreSSLErrors) {
+        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+
+        if (StringUtils.isNotBlank(config) || StringUtils.isBlank(endpoint) || StringUtils.isBlank(credentialsId)) {
+            return FormValidation.ok();
+        }
+
+        try {
+            OrkaClient client = this.clientFactory.getOrkaClient(endpoint, credentialsId, useJenkinsProxySettings,
+                    ignoreSSLErrors);
+            EmulatorConfigResponse response = client.getEmulatorConfigs();
+            if (!response.isSuccessful()) {
+                return FormValidation.error("Could not list emulator configs: " + response.getMessage());
+            }
+            if (response.getConfigs().isEmpty()) {
+                return FormValidation.error(
+                        "The cluster has no Android emulator configs. Create one with orka emulator-config create.");
+            }
+        } catch (Exception e) {
+            logger.log(Level.WARNING, "Exception in doCheckEmulatorConfig", e);
+            return FormValidation.error("Could not list emulator configs: " + e.getMessage());
+        }
+
+        return FormValidation.ok();
     }
 
     public FormValidation doCheckNamespace(String endpoint, String credentialsId, boolean useJenkinsProxySettings,
