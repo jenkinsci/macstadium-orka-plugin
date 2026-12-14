@@ -13,6 +13,7 @@ import hudson.model.Label;
 import hudson.model.Node.Mode;
 import hudson.model.Saveable;
 import hudson.model.labels.LabelAtom;
+import hudson.slaves.EnvironmentVariablesNodeProperty;
 import hudson.slaves.NodeProperty;
 import hudson.slaves.NodePropertyDescriptor;
 import hudson.slaves.RetentionStrategy;
@@ -20,27 +21,36 @@ import hudson.util.DescribableList;
 import hudson.util.FormValidation;
 import hudson.util.ListBoxModel;
 import io.jenkins.plugins.orka.client.DeploymentResponse;
+import io.jenkins.plugins.orka.client.EmulatorDeploymentResponse;
+import io.jenkins.plugins.orka.helpers.AdbKeyForwarding;
+import io.jenkins.plugins.orka.helpers.AndroidEmulatorEnvironment;
 import io.jenkins.plugins.orka.helpers.CredentialsHelper;
 import io.jenkins.plugins.orka.helpers.FormValidator;
 import io.jenkins.plugins.orka.helpers.OrkaClientFactory;
 import io.jenkins.plugins.orka.helpers.OrkaInfoHelper;
 import io.jenkins.plugins.orka.helpers.OrkaRetentionStrategy;
+import io.jenkins.plugins.orka.helpers.ProvisioningBackoff;
 import io.jenkins.plugins.orka.helpers.Utils;
 import io.jenkins.plugins.orka.helpers.VMNameGenerator;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.logging.Logger;
 
 import jenkins.model.Jenkins;
 
 import org.apache.commons.lang.StringUtils;
 import org.kohsuke.stapler.DataBoundConstructor;
+import org.kohsuke.stapler.DataBoundSetter;
 import org.kohsuke.stapler.QueryParameter;
 import org.kohsuke.stapler.verb.POST;
 
@@ -50,6 +60,7 @@ public class AgentTemplate implements Describable<AgentTemplate> {
     private static final String orka2xOption = "orka2xOption";
     private static final String orka3xDirectOption = "orka3xDirect";
     private static final String orka3xVmConfigOption = "orka3xVmConfig";
+    private static final int defaultEmulatorDeployTimeout = 10;
     private String vmCredentialsId;
 
     private String namePrefix;
@@ -87,7 +98,13 @@ public class AgentTemplate implements Describable<AgentTemplate> {
     private String jvmOptions;
     private String javaPath;
 
+    private List<AndroidEmulatorTemplate> emulators;
+    private String adbPublicKey;
+    private Integer emulatorDeployTimeout;
+
     private transient OrkaCloud parent;
+    private transient ProvisioningBackoff emulatorBackoff;
+    private transient LongSupplier clock;
 
     private transient String vm;
     private transient String baseImage;
@@ -341,11 +358,40 @@ public class AgentTemplate implements Describable<AgentTemplate> {
         return Objects.requireNonNull(this.nodeProperties);
     }
 
+    public List<AndroidEmulatorTemplate> getEmulators() {
+        return this.emulators != null ? Collections.unmodifiableList(this.emulators) : Collections.emptyList();
+    }
+
+    @DataBoundSetter
+    public void setEmulators(List<AndroidEmulatorTemplate> emulators) {
+        this.emulators = emulators != null ? new ArrayList<>(emulators) : null;
+    }
+
+    public String getAdbPublicKey() {
+        return this.adbPublicKey;
+    }
+
+    @DataBoundSetter
+    public void setAdbPublicKey(String adbPublicKey) {
+        this.adbPublicKey = Util.fixEmptyAndTrim(adbPublicKey);
+    }
+
+    public int getEmulatorDeployTimeout() {
+        return this.emulatorDeployTimeout != null && this.emulatorDeployTimeout > 0 ? this.emulatorDeployTimeout
+                : defaultEmulatorDeployTimeout;
+    }
+
+    @DataBoundSetter
+    public void setEmulatorDeployTimeout(Integer emulatorDeployTimeout) {
+        this.emulatorDeployTimeout = emulatorDeployTimeout;
+    }
+
     public Descriptor<AgentTemplate> getDescriptor() {
         return Jenkins.get().getDescriptor(getClass());
     }
 
     public OrkaProvisionedAgent provision() throws IOException, FormException {
+        long startedAt = this.currentTimeMillis();
         String name = VMNameGenerator.generateName(this.namePrefix);
         logger.fine("Deploying VM for label " + this.labelString + " with name " + name);
 
@@ -354,7 +400,7 @@ public class AgentTemplate implements Describable<AgentTemplate> {
             response = this.deployVM(name);
         } catch (Exception e) {
             logger.warning("Exception while deploying VM with name " + name + ". Deleting VM.");
-            this.parent.deleteVM(name, this.namespace);
+            this.parent.deleteFailedVM(name, this.namespace);
             throw e;
         }
 
@@ -369,15 +415,15 @@ public class AgentTemplate implements Describable<AgentTemplate> {
 
             String host = this.parent.getRealHost(response.getIP());
             String vmId = response.getName();
+            List<AndroidEmulatorEnvironment.Emulator> emulators = this.deployEmulatorsWithBackoff(vmId, startedAt);
 
-            return new OrkaProvisionedAgent(this.parent.getDisplayName(), vmId, response.getIP(),
-                    host, response.getSSH(), this.namespace, this.vmCredentialsId, this.numExecutors, this.remoteFS,
-                    this.mode,
-                    this.labelString, this.retentionStrategy,
-                    this.nodeProperties, this.jvmOptions, this.javaPath);
+            return new OrkaProvisionedAgent(this.parent.getDisplayName(), vmId, response.getIP(), host,
+                    response.getSSH(), this.namespace, this.vmCredentialsId, this.numExecutors, this.remoteFS,
+                    this.mode, this.labelString, this.retentionStrategy, this.getAgentNodeProperties(emulators),
+                    this.jvmOptions, this.javaPath);
         } catch (Exception e) {
             logger.warning("Exception while creating provisioned agent. Deleting VM.");
-            this.parent.deleteVM(response.getName(), this.namespace);
+            this.parent.deleteFailedVM(response.getName(), this.namespace);
 
             throw e;
         }
@@ -403,8 +449,138 @@ public class AgentTemplate implements Describable<AgentTemplate> {
                 this.useLegacyIO, this.useGpuPassthrough, this.displayWidth, this.displayHeight, this.displayDpi);
     }
 
+    // An emulator failure makes the template wait before it provisions again, so a config that cannot start does
+    // not deploy and delete a VM on every provisioning cycle.
+    private List<AndroidEmulatorEnvironment.Emulator> deployEmulatorsWithBackoff(String vmName, long startedAt)
+            throws IOException {
+        if (this.getEmulators().isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        try {
+            List<AndroidEmulatorEnvironment.Emulator> deployed = this.deployEmulators(vmName);
+            this.getEmulatorBackoff().recordSuccess();
+            return deployed;
+        } catch (IOException | RuntimeException e) {
+            this.getEmulatorBackoff().recordFailure(startedAt, e.getMessage());
+            throw e;
+        }
+    }
+
+    // Deploys the template's emulators one at a time, paired with the VM, within one timeout for all of them. A
+    // failure throws, and the caller's VM delete cascades to every emulator already deployed, because the VM owns
+    // them.
+    private List<AndroidEmulatorEnvironment.Emulator> deployEmulators(String vmName) throws IOException {
+        List<AndroidEmulatorEnvironment.Emulator> deployed = new ArrayList<>();
+        List<AndroidEmulatorTemplate> templates = this.getEmulators();
+        String key = AdbKeyForwarding.isEnabled() ? this.adbPublicKey : null;
+        int timeoutMinutes = this.getEmulatorDeployTimeout();
+        long deadline = this.currentTimeMillis() + TimeUnit.MINUTES.toMillis(timeoutMinutes);
+
+        for (int i = 0; i < templates.size(); i++) {
+            String emulatorConfig = templates.get(i).getConfig();
+            String emulatorName = AndroidEmulatorEnvironment.getEmulatorName(vmName, i + 1);
+            if (emulatorName.length() > AndroidEmulatorEnvironment.MAX_NAME_LENGTH) {
+                throw new IOException(String.format(
+                        "Emulator name %s is longer than %d characters. Shorten the template's name prefix.",
+                        emulatorName, AndroidEmulatorEnvironment.MAX_NAME_LENGTH));
+            }
+
+            long remainingMillis = deadline - this.currentTimeMillis();
+            if (remainingMillis <= 0) {
+                throw new IOException(String.format(
+                        "The %d minute emulator deploy timeout ran out before emulator %s with config %s for VM %s "
+                                + "could be deployed",
+                        timeoutMinutes, emulatorName, emulatorConfig, vmName));
+            }
+            // The API takes whole minutes, so a deploy gets the minutes left rounded up. Rounding down would
+            // turn a last half minute into zero, which the API reads as its own default.
+            int remainingMinutes = (int) ((remainingMillis + TimeUnit.MINUTES.toMillis(1) - 1)
+                    / TimeUnit.MINUTES.toMillis(1));
+            logger.fine(String.format("Deploying emulator %s with config %s for VM %s with %d minutes left",
+                    emulatorName, emulatorConfig, vmName, remainingMinutes));
+
+            EmulatorDeploymentResponse response = this.parent.deployEmulator(this.namespace, vmName, emulatorConfig,
+                    emulatorName, key, remainingMinutes);
+            logger.fine(String.valueOf(response));
+
+            if (!response.isSuccessful()) {
+                throw new IOException(String.format("Deploying emulator %s with config %s for VM %s failed with: %s",
+                        emulatorName, emulatorConfig, vmName, Utils.getErrorMessage(response)));
+            }
+            if (StringUtils.isBlank(response.getRelayIP()) || response.getRelayPort() == 0) {
+                throw new IOException(String.format("Emulator %s for VM %s is running but has no ADB relay address",
+                        response.getName(), vmName));
+            }
+            if (key != null) {
+                this.verifyAdbPublicKey(response.getName(), vmName);
+            }
+
+            deployed.add(new AndroidEmulatorEnvironment.Emulator(response.getName(), emulatorConfig,
+                    response.getRelayIP(), response.getRelayPort()));
+        }
+
+        return deployed;
+    }
+
+    // Clusters without adb key support accept a deploy with a key, drop the key and still report success. The
+    // emulator then refuses every adb connection, so read it back and fail here, where the reason can be given.
+    private void verifyAdbPublicKey(String emulatorName, String vmName) throws IOException {
+        EmulatorDeploymentResponse emulator = this.parent.getEmulator(this.namespace, emulatorName);
+        if (!emulator.isSuccessful()) {
+            throw new IOException(String.format("Reading back emulator %s for VM %s failed with: %s", emulatorName,
+                    vmName, Utils.getErrorMessage(emulator)));
+        }
+        if (StringUtils.isBlank(emulator.getAdbPublicKey())) {
+            throw new IOException(String.format("Emulator %s for VM %s did not keep the template's ADB public key. %s",
+                    emulatorName, vmName, AndroidEmulatorEnvironment.ADB_KEY_UNSUPPORTED));
+        }
+    }
+
+    // The relay address is only routable from the node, so it is passed through without address mapping.
+    private List<? extends NodeProperty<?>> getAgentNodeProperties(
+            List<AndroidEmulatorEnvironment.Emulator> emulators) {
+        if (emulators.isEmpty()) {
+            return this.nodeProperties;
+        }
+
+        List<NodeProperty<?>> properties = new ArrayList<>();
+        List<EnvironmentVariablesNodeProperty.Entry> entries = new ArrayList<>();
+        for (NodeProperty<?> property : this.nodeProperties) {
+            if (property instanceof EnvironmentVariablesNodeProperty) {
+                ((EnvironmentVariablesNodeProperty) property).getEnvVars()
+                        .forEach((key, value) -> entries.add(new EnvironmentVariablesNodeProperty.Entry(key, value)));
+            } else {
+                properties.add(property);
+            }
+        }
+        for (Map.Entry<String, String> variable : AndroidEmulatorEnvironment.build(emulators).entrySet()) {
+            entries.add(new EnvironmentVariablesNodeProperty.Entry(variable.getKey(), variable.getValue()));
+        }
+        properties.add(new EnvironmentVariablesNodeProperty(entries));
+
+        return properties;
+    }
+
     void setParent(OrkaCloud parent) {
         this.parent = parent;
+    }
+
+    // Kept in memory only: saving the cloud's configuration or restarting Jenkins starts each template afresh.
+    public synchronized ProvisioningBackoff getEmulatorBackoff() {
+        if (this.emulatorBackoff == null) {
+            this.emulatorBackoff = new ProvisioningBackoff(this::currentTimeMillis);
+        }
+        return this.emulatorBackoff;
+    }
+
+    @VisibleForTesting
+    void setClock(LongSupplier clock) {
+        this.clock = clock;
+    }
+
+    private long currentTimeMillis() {
+        return this.clock != null ? this.clock.getAsLong() : System.currentTimeMillis();
     }
 
     protected Object readResolve() {
@@ -477,6 +653,20 @@ public class AgentTemplate implements Describable<AgentTemplate> {
         public FormValidation doCheckDisplayDpi(@QueryParameter String value) {
             return this.formValidator.doCheckDisplayDpi(value);
         }   
+
+        public boolean isAdbKeyForwardingEnabled() {
+            return AdbKeyForwarding.isEnabled();
+        }
+
+        @POST
+        public FormValidation doCheckAdbPublicKey(@QueryParameter String value) {
+            return FormValidator.doCheckAdbPublicKey(value);
+        }
+
+        @POST
+        public FormValidation doCheckEmulatorDeployTimeout(@QueryParameter String value) {
+            return FormValidator.doCheckEmulatorDeployTimeout(value);
+        }
 
         @POST
         public FormValidation doCheckJavaPath(@QueryParameter String value) {
@@ -566,6 +756,7 @@ public class AgentTemplate implements Describable<AgentTemplate> {
                 + ", deploymentOption=" + deploymentOption + ", orka3xInputMode=" + orka3xInputMode
                 + ", orka3xVmConfig=" + orka3xVmConfig + ", numExecutors=" + numExecutors + ", mode=" + mode
                 + ", remoteFS=" + remoteFS + ", labelString=" + labelString + ", retentionStrategy=" + retentionStrategy
-                + "]";
+                + ", emulators=" + emulators + ", hasAdbPublicKey=" + (adbPublicKey != null)
+                + ", emulatorDeployTimeout=" + emulatorDeployTimeout + "]";
     }
 }

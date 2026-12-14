@@ -1,14 +1,18 @@
 package io.jenkins.plugins.orka.helpers;
 
 import hudson.util.FormValidation;
+import io.jenkins.plugins.orka.client.EmulatorConfigResponse;
 import io.jenkins.plugins.orka.client.HealthCheckResponse;
 import io.jenkins.plugins.orka.client.NodeResponse;
 import io.jenkins.plugins.orka.client.OrkaClient;
+import io.jenkins.plugins.orka.helpers.AdbKeyForwarding;
+import io.jenkins.plugins.orka.helpers.AndroidEmulatorEnvironment;
 import io.jenkins.plugins.orka.helpers.ImageRegexOCI;
 
 import java.io.IOException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 import jenkins.model.Jenkins;
 
@@ -26,6 +30,13 @@ public class FormValidator {
     private static final int maxDisplayHeight = 2160;
     private static final int minDisplayDpi = 60;
     private static final int maxDisplayDpi = 320;
+    // Mirrors the AndroidEmulatorInstance CRD's validation of spec.adbPublicKey.
+    private static final int maxAdbPublicKeyLength = 1024;
+    private static final Pattern adbPublicKeyPattern = Pattern
+            .compile("^QAAAA[A-Za-z0-9+/]{694}=( [A-Za-z0-9@._+-]{1,256})?$");
+    // A VM is named <prefix>-<5 characters> and its emulators <vm>-emu-<n>, which adds 12 characters for up to
+    // nine emulators. Provisioning checks the final name, which covers longer lists.
+    private static final int maxEmulatorNamePrefixLength = AndroidEmulatorEnvironment.MAX_NAME_LENGTH - 12;
 
     private OrkaClientFactory clientFactory;
 
@@ -180,6 +191,82 @@ public class FormValidator {
             return FormValidation.warning(
                     "Java path contains whitespace. It is passed to the agent start command unquoted");
         }
+        return FormValidation.ok();
+    }
+
+    public static FormValidation doCheckAdbPublicKey(String adbPublicKey) {
+        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+
+        String key = StringUtils.trimToEmpty(adbPublicKey);
+        if (key.isEmpty() || (key.length() <= maxAdbPublicKeyLength && adbPublicKeyPattern.matcher(key).matches())) {
+            return FormValidation.ok();
+        }
+        return FormValidation.error(
+                "ADB public key must be the contents of an adb public key file, such as ~/.android/adbkey.pub");
+    }
+
+    public static FormValidation doCheckEmulatorDeployTimeout(String emulatorDeployTimeout) {
+        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+
+        if (StringUtils.isBlank(emulatorDeployTimeout)) {
+            return FormValidation.ok();
+        }
+        return FormValidation.validatePositiveInteger(emulatorDeployTimeout);
+    }
+
+    // Checks one emulator row of a template. The row is the only place that can see both the emulator and the
+    // template's name prefix and adb key, so the checks that combine them live here.
+    public FormValidation doCheckEmulatorConfig(String config, String namePrefix, String adbPublicKey,
+            String endpoint, String credentialsId, boolean useJenkinsProxySettings, boolean ignoreSSLErrors) {
+        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+
+        int prefixLength = StringUtils.trimToEmpty(namePrefix).length();
+        if (prefixLength > maxEmulatorNamePrefixLength) {
+            return FormValidation.error(String.format(
+                    "The template's name prefix is %d characters long. With emulators it can be at most %d, so "
+                            + "that emulator names fit in %d characters.",
+                    prefixLength, maxEmulatorNamePrefixLength, AndroidEmulatorEnvironment.MAX_NAME_LENGTH));
+        }
+        if (StringUtils.isBlank(endpoint) || StringUtils.isBlank(credentialsId)) {
+            return FormValidation.ok();
+        }
+
+        // The config can only be picked from the cluster's list, so a blank value means there was nothing to pick
+        // and the reason is worth an error. With a value, a failed lookup only costs the Play Store warning.
+        boolean hasConfig = StringUtils.isNotBlank(config);
+        EmulatorConfigResponse response;
+        try {
+            OrkaClient client = this.clientFactory.getOrkaClient(endpoint, credentialsId, useJenkinsProxySettings,
+                    ignoreSSLErrors);
+            response = client.getEmulatorConfigs();
+        } catch (Exception e) {
+            logger.log(Level.WARNING, "Exception in doCheckEmulatorConfig", e);
+            return hasConfig ? FormValidation.ok()
+                    : FormValidation.error("Could not list emulator configs: " + e.getMessage());
+        }
+
+        if (!response.isSuccessful()) {
+            return hasConfig ? FormValidation.ok()
+                    : FormValidation.error("Could not list emulator configs: " + response.getMessage());
+        }
+        if (!hasConfig) {
+            return response.getConfigs().isEmpty() ? FormValidation.error(
+                    "The cluster has no Android emulator configs. Create one with orka3 emulator-config create.")
+                    : FormValidation.ok();
+        }
+
+        boolean isPlayStore = response.getConfigs().stream().anyMatch(c -> config.equals(c.getName())
+                && AndroidEmulatorEnvironment.PLAY_STORE_IMAGE_TYPE.equals(c.getImageType()));
+        if (isPlayStore && !AdbKeyForwarding.isEnabled()) {
+            return FormValidation.warning("This config uses a Play Store image, which this plugin does not support "
+                    + "yet. The emulator will start, but adb in the build will report it as unauthorized.");
+        }
+        if (isPlayStore && StringUtils.isBlank(adbPublicKey)) {
+            return FormValidation.warning("This config uses a Play Store image, which only accepts adb from a known "
+                    + "key. Set the template's ADB Public Key, or adb in the build will report the emulator as "
+                    + "unauthorized.");
+        }
+
         return FormValidation.ok();
     }
 

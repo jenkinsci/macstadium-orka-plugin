@@ -11,6 +11,7 @@ This guide provides information about how to build, package, and run the plugin 
 - [User Interface](#user-interface)
   - [UI Bindings](#ui-bindings)
 - [Persisting State](#persisting-state)
+- [Feature Flags](#feature-flags)
 - [Changing the Supported Jenkins Version](#changing-the-supported-jenkins-version)
 - [Changing Plugin Version](#changing-the-plugin-version)
 
@@ -110,6 +111,28 @@ Common naming conventions:
 ## Persisting State
 
 Jenkins persists state by serializing classes (e.g., clouds, agents) to XML files and deserializing them on load. To exclude a property from serialization, mark it as transient.
+
+## Feature Flags
+
+A feature that depends on an Orka release that has not shipped yet goes behind a flag that is off by default. Flags are Java system properties read once at startup, and each has a setter so it can be changed from the script console without a restart.
+
+| Flag | What it turns on |
+| --- | --- |
+| `io.jenkins.plugins.orka.adbKeyForwarding` | The `ADB Public Key` field of an agent template. The key is sent with every Android emulator deploy, which `google_apis_playstore` images need, and read back afterwards. Needs an Orka release with ADB key support (OK-6233). On a cluster without it, provisioning fails with a message that says so. |
+
+To turn a flag on with `mvn hpi:run`:
+
+```bash
+mvn hpi:run -Dio.jenkins.plugins.orka.adbKeyForwarding=true
+```
+
+On a Jenkins that is already running, from `Manage Jenkins` -> `Script Console`:
+
+```groovy
+io.jenkins.plugins.orka.helpers.AdbKeyForwarding.setEnabled(true)
+```
+
+While `adbKeyForwarding` is off, the field is not shown, no key is sent, and saving a template clears a key that was saved while the flag was on. When the Orka release ships, change the default in [AdbKeyForwarding.java](../src/main/java/io/jenkins/plugins/orka/helpers/AdbKeyForwarding.java) and document Play Store images in the [README](../README.md).
 
 ## Changing the Supported Jenkins Version
 

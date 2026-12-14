@@ -96,6 +96,70 @@ If you previously used an existing VM config to deploy VMs, you will see a radio
 - Orka 3.x Deployment - The new way of deploying VMs. Does not require a VM config. If you previously had `Create a new VM config` enabled, your settings have been automatically migrated to this option
 - Orka 2.x Deployment - The legacy way of deploying VMs. If you previously used an existing VM config, your settings have been automatically migrated to this option. All settings are `read-only`. If you need to make changes, you will need to migrate to the `Orka 3.x Deployment` option.
 
+### Android emulators
+
+An agent template can list Android emulators. Each agent then gets its own emulators, started on the same Orka node as the agent's VM, and builds on the agent reach them over adb.
+
+Requirements:
+
+- Orka 4.0.0 or later and Apple silicon nodes. On an older cluster, provisioning fails with `Android emulators require Orka 4.0.0 or later`.
+- At least one emulator config on the cluster. Emulator configs live in the `orka-default` namespace and are created with `orka3 emulator-config create`. The token the cloud uses must be allowed to list them.
+- A VM image with `adb` installed.
+- 5 to 6 GB of free memory on the node for each emulator. Orka does not reserve memory for emulators, so an emulator on a node that is short of memory fails slowly, with a boot failure or a timeout, not with a capacity error.
+
+To configure, open the Orka template and fill in the `Android Emulators` section:
+
+- Emulators - Click `Add Emulator` and pick an emulator config for each emulator the agent needs. The list is empty by default, and a template with no emulators works as before.
+- Emulator Deploy Timeout in Minutes - How long to wait for all of the template's emulators to start. Defaults to 10. The emulators start one after another and share this time. The first deploy of a system image on a node pulls the image and can take several minutes.
+
+With emulators, the `Name Prefix` of the template can be at most 51 characters.
+
+If an emulator fails to start, the agent is not created and its VM is deleted. The template then waits before it tries again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A successful deploy, or saving the cloud's configuration, clears the wait. While a template has a failure, `Manage Jenkins` shows it with the reason.
+
+When the agent is terminated, Orka deletes its emulators together with the VM.
+
+**Note** Any VM on an Orka node can reach the emulators running on that node, not only the VM they were deployed for.
+
+**Note** Images of type `google_apis_playstore` are not supported yet. Such an emulator starts, but adb reports it as `unauthorized`.
+
+#### Environment variables
+
+Every build on the agent gets these environment variables. Emulators are numbered from 1, in the order they are listed in the template.
+
+| Variable | Value |
+| --- | --- |
+| `ORKA_EMULATOR_COUNT` | The number of emulators |
+| `ORKA_EMULATOR_<n>_ADB` | The adb address of emulator `n`, as `host:port` |
+| `ORKA_EMULATOR_<n>_ADB_HOST`, `ORKA_EMULATOR_<n>_ADB_PORT` | The two parts of that address |
+| `ORKA_EMULATOR_<n>_NAME` | The name of the emulator in Orka |
+| `ORKA_EMULATOR_<n>_CONFIG` | The emulator config it was deployed from |
+| `ORKA_EMULATOR_ADB`, `ORKA_EMULATOR_ADB_HOST`, `ORKA_EMULATOR_ADB_PORT` | The address of the first emulator |
+| `ORKA_EMULATOR_ADB_TARGETS` | The addresses of all emulators, comma separated |
+| `ORKA_EMULATOR_<CONFIG>_ADB` and the other four fields | The same values by config name, for example `ORKA_EMULATOR_PIXEL9_API36_ADB` for the config `pixel9-api36` |
+
+`<CONFIG>` is the config name in upper case, with every character other than a letter or a digit replaced by `_`. If two emulators get the same `<CONFIG>`, the variables point to the first of them. The numbered variables always work.
+
+#### Using an emulator in a build
+
+The emulator is running when the build starts, but Android may still be booting. The build connects with adb and waits for the boot to finish:
+
+```groovy
+pipeline {
+  agent { label 'orka-android' }
+  stages {
+    stage('Instrumented tests') {
+      steps {
+        sh 'adb connect "$ORKA_EMULATOR_ADB"'
+        sh '''adb -s "$ORKA_EMULATOR_ADB" shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' '''
+        sh './gradlew connectedAndroidTest'
+      }
+    }
+  }
+}
+```
+
+Orka does not restart an emulator that crashes. Its variables then point to nothing until the agent is terminated.
+
 #### Troubleshooting
 
 ##### Enabling Plugin Logs

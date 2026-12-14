@@ -1,6 +1,7 @@
 package io.jenkins.plugins.orka;
 
 import com.cloudbees.plugins.credentials.common.StandardCredentials;
+import com.google.common.annotations.VisibleForTesting;
 
 import hudson.Extension;
 import hudson.model.Computer;
@@ -14,16 +15,20 @@ import hudson.util.ListBoxModel;
 
 import io.jenkins.plugins.orka.client.DeletionResponse;
 import io.jenkins.plugins.orka.client.DeploymentResponse;
+import io.jenkins.plugins.orka.client.EmulatorDeploymentResponse;
+import io.jenkins.plugins.orka.client.OrkaClient;
 import io.jenkins.plugins.orka.client.OrkaVMConfig;
 import io.jenkins.plugins.orka.helpers.CapacityHandler;
 import io.jenkins.plugins.orka.helpers.CredentialsHelper;
 import io.jenkins.plugins.orka.helpers.FormValidator;
 import io.jenkins.plugins.orka.helpers.OrkaClientFactory;
+import io.jenkins.plugins.orka.helpers.ProvisioningBackoff;
 import io.jenkins.plugins.orka.helpers.Utils;
 
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -45,6 +50,7 @@ public class OrkaCloud extends Cloud {
     private static final int recommendedMinTimeout = 30;
     private static final int defaultTimeout = 600;
     private static final int defaultHttpTimeout = 300;
+    private static final int emulatorDeployHttpMarginSeconds = 60;
 
     private String credentialsId;
     private String endpoint;
@@ -216,20 +222,54 @@ public class OrkaCloud extends Cloud {
     }
 
     public void deleteVM(String name, String namespace) throws IOException {
+        this.deleteVM(name, namespace, true);
+    }
+
+    private void deleteVM(String name, String namespace, boolean countedAsRunning) {
         try {
-            DeletionResponse deletionResponse = new OrkaClientFactory().getOrkaClient(this.endpoint,
-                    this.credentialsId, this.httpTimeout, this.useJenkinsProxySettings, this.ignoreSSLErrors)
-                    .deleteVM(name, namespace);
+            DeletionResponse deletionResponse = this.getClient(this.httpTimeout).deleteVM(name, namespace);
 
             if (deletionResponse.isSuccessful()) {
                 logger.info("VM " + name + " is successfully deleted.");
-                this.capacityHandler.removeRunningInstance();
+                if (countedAsRunning) {
+                    this.capacityHandler.removeRunningInstance();
+                }
             } else {
                 logger.warning("Deleting VM " + name + " failed with: " + Utils.getErrorMessage(deletionResponse));
             }
         } catch (Exception ex) {
             logger.log(Level.WARNING, "Failed to delete a VM with name:" + name, ex);
         }
+    }
+
+    // Deletes the VM of a provision that failed before its agent existed. Such a VM was only ever a planned
+    // instance, which the provisioning task releases, so the running count must not change.
+    public void deleteFailedVM(String name, String namespace) {
+        this.deleteVM(name, namespace, false);
+    }
+
+    // The API holds the deploy request open until the emulator is running, so the read timeout must outlast the
+    // time the deploy is given.
+    public EmulatorDeploymentResponse deployEmulator(String namespace, String vmName, String config, String name,
+            String adbPublicKey, int timeoutMinutes) throws IOException {
+        int httpClientTimeout = Math.max(this.httpTimeout, timeoutMinutes * 60 + emulatorDeployHttpMarginSeconds);
+        return this.getClient(httpClientTimeout).deployEmulator(namespace, vmName, config, name, adbPublicKey,
+                timeoutMinutes);
+    }
+
+    public EmulatorDeploymentResponse getEmulator(String namespace, String name) throws IOException {
+        return this.getClient(this.httpTimeout).getEmulator(namespace, name);
+    }
+
+    @VisibleForTesting
+    OrkaClient getClient(int httpClientTimeout) throws IOException {
+        return new OrkaClientFactory().getOrkaClient(this.endpoint, this.credentialsId, httpClientTimeout,
+                this.useJenkinsProxySettings, this.ignoreSSLErrors);
+    }
+
+    @VisibleForTesting
+    CapacityHandler getCapacityHandler() {
+        return this.capacityHandler;
     }
 
     public String getRealHost(String host) {
@@ -250,6 +290,15 @@ public class OrkaCloud extends Cloud {
             if (template == null) {
                 logger.fine(provisionIdString + "Couldn't find template for label " + labelName
                         + ". Stopping provisioning.");
+                return Collections.emptyList();
+            }
+
+            ProvisioningBackoff emulatorBackoff = template.getEmulatorBackoff();
+            if (emulatorBackoff.isBackingOff()) {
+                Level level = emulatorBackoff.shouldReportWait() ? Level.INFO : Level.FINE;
+                logger.log(level, String.format("%sNot provisioning for label %s until %tT: the last Android emulator "
+                        + "deploy failed with: %s", provisionIdString, labelName,
+                        new Date(emulatorBackoff.getNextAttemptAt()), emulatorBackoff.getLastFailure()));
                 return Collections.emptyList();
             }
 
