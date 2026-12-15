@@ -477,14 +477,17 @@ public class AgentTemplate implements Describable<AgentTemplate> {
         int timeoutMinutes = this.getEmulatorDeployTimeout();
         long deadline = this.currentTimeMillis() + TimeUnit.MINUTES.toMillis(timeoutMinutes);
 
+        // The last name is the longest, so checking it first fails before any emulator is deployed.
+        String lastName = AndroidEmulatorEnvironment.getEmulatorName(vmName, templates.size());
+        if (lastName.length() > AndroidEmulatorEnvironment.MAX_NAME_LENGTH) {
+            throw new IOException(String.format(
+                    "Emulator name %s is longer than %d characters. Shorten the template's name prefix.",
+                    lastName, AndroidEmulatorEnvironment.MAX_NAME_LENGTH));
+        }
+
         for (int i = 0; i < templates.size(); i++) {
             String emulatorConfig = templates.get(i).getConfig();
             String emulatorName = AndroidEmulatorEnvironment.getEmulatorName(vmName, i + 1);
-            if (emulatorName.length() > AndroidEmulatorEnvironment.MAX_NAME_LENGTH) {
-                throw new IOException(String.format(
-                        "Emulator name %s is longer than %d characters. Shorten the template's name prefix.",
-                        emulatorName, AndroidEmulatorEnvironment.MAX_NAME_LENGTH));
-            }
 
             long remainingMillis = deadline - this.currentTimeMillis();
             if (remainingMillis <= 0) {

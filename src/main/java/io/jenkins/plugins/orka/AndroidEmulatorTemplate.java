@@ -53,14 +53,22 @@ public class AndroidEmulatorTemplate extends AbstractDescribableImpl<AndroidEmul
         }
 
         @POST
-        public ListBoxModel doFillConfigItems(@QueryParameter @RelativePath("../..") String endpoint,
+        public ListBoxModel doFillConfigItems(@QueryParameter String config,
+                @QueryParameter @RelativePath("../..") String endpoint,
                 @QueryParameter @RelativePath("../..") String credentialsId,
                 @QueryParameter @RelativePath("../..") Boolean useJenkinsProxySettings,
                 @QueryParameter @RelativePath("../..") Boolean ignoreSSLErrors) {
 
             Jenkins.get().checkPermission(Jenkins.ADMINISTER);
-            return this.infoHelper.doFillEmulatorConfigItems(endpoint, credentialsId,
+            ListBoxModel model = this.infoHelper.doFillEmulatorConfigItems(endpoint, credentialsId,
                     Boolean.TRUE.equals(useJenkinsProxySettings), Boolean.TRUE.equals(ignoreSSLErrors));
+            // The lookup returns nothing when the Orka API cannot be reached. Without the saved value in the
+            // list, the select would post nothing and saving the page would clear the config.
+            String saved = Util.fixEmptyAndTrim(config);
+            if (saved != null && model.stream().noneMatch(option -> saved.equals(option.value))) {
+                model.add(saved);
+            }
+            return model;
         }
 
         @POST

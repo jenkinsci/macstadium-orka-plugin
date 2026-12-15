@@ -238,6 +238,31 @@ public class AgentTemplateTest {
     }
 
     @Test
+    public void when_only_the_last_emulator_name_is_too_long_should_fail_before_deploying()
+            throws IOException, FormException {
+        // "-emu-9" still fits in 63 characters after a 57 character VM name, and "-emu-10" does not.
+        String vmName = StringUtils.repeat("v", 57);
+        AgentTemplate agentTemplate = this.getAgentTemplate();
+        agentTemplate.setEmulators(Collections.nCopies(10, new AndroidEmulatorTemplate("pixel9-api36")));
+        OrkaCloud cloud = this.getCloud();
+        when(cloud.deployVM(any(), any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new DeploymentResponse(ip, sshPort, vmName, null));
+        agentTemplate.setParent(cloud);
+
+        try {
+            agentTemplate.provision();
+            fail("Expected the provision to fail");
+        } catch (IOException e) {
+            assertTrue(e.getMessage().contains(vmName + "-emu-10"));
+            assertTrue(e.getMessage().contains("longer than 63 characters"));
+        }
+
+        verify(cloud, never()).deployEmulator(any(), any(), any(), any(), any(), anyInt());
+        verify(cloud).deleteFailedVM(vmName, Constants.DEFAULT_NAMESPACE);
+    }
+
+    @Test
     public void when_emulator_name_is_too_long_should_fail_before_deploying() throws IOException, FormException {
         String longVmName = StringUtils.repeat("v", 58);
         AgentTemplate agentTemplate = this.getAgentTemplate();
@@ -481,11 +506,38 @@ public class AgentTemplateTest {
                 new OrkaEmulatorConfig("tablet-api35", "android-35", "google_apis_playstore", null)), null));
         AndroidEmulatorTemplate.DescriptorImpl descriptor = this.getEmulatorDescriptor(client);
 
-        ListBoxModel items = descriptor.doFillConfigItems("endpoint", "credentials", false, false);
+        ListBoxModel items = descriptor.doFillConfigItems(null, "endpoint", "credentials", false, false);
 
         assertEquals(Arrays.asList("pixel9-api36", "tablet-api35"),
                 Arrays.asList(items.get(0).value, items.get(1).value));
-        assertTrue(descriptor.doFillConfigItems(null, "credentials", false, false).isEmpty());
+        assertTrue(descriptor.doFillConfigItems(null, null, "credentials", false, false).isEmpty());
+    }
+
+    @Test
+    public void when_filling_emulator_configs_fails_should_keep_the_saved_config() throws IOException {
+        OrkaClient client = mock(OrkaClient.class);
+        when(client.getEmulatorConfigs()).thenThrow(new IOException("Orka API is down"));
+        AndroidEmulatorTemplate.DescriptorImpl descriptor = this.getEmulatorDescriptor(client);
+
+        ListBoxModel items = descriptor.doFillConfigItems("pixel9-api36", "endpoint", "credentials", false, false);
+
+        assertEquals(1, items.size());
+        assertEquals("pixel9-api36", items.get(0).value);
+        assertTrue(descriptor.doFillConfigItems(" ", "endpoint", "credentials", false, false).isEmpty());
+    }
+
+    @Test
+    public void when_filling_emulator_configs_should_not_repeat_the_saved_config() throws IOException {
+        OrkaClient client = mock(OrkaClient.class);
+        when(client.getEmulatorConfigs()).thenReturn(new EmulatorConfigResponse(Arrays.asList(
+                new OrkaEmulatorConfig("pixel9-api36", "android-36", "google_apis", "pixel_9")), null));
+        AndroidEmulatorTemplate.DescriptorImpl descriptor = this.getEmulatorDescriptor(client);
+
+        assertEquals(1, descriptor.doFillConfigItems("pixel9-api36", "endpoint", "credentials", false, false).size());
+        ListBoxModel withRemoved = descriptor.doFillConfigItems("removed-config", "endpoint", "credentials", false,
+                false);
+        assertEquals(Arrays.asList("pixel9-api36", "removed-config"),
+                Arrays.asList(withRemoved.get(0).value, withRemoved.get(1).value));
     }
 
     @Test
