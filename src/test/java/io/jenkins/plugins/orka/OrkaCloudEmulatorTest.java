@@ -86,7 +86,7 @@ public class OrkaCloudEmulatorTest {
 
         assertFalse(monitor.isActivated());
 
-        template.getEmulatorBackoff().recordFailure(System.currentTimeMillis(), "no node has capacity");
+        template.getEmulatorBackoff().recordFailure(System.currentTimeMillis(), "no node has capacity", true);
 
         assertTrue(monitor.isActivated());
         List<EmulatorProvisioningMonitor.Failure> failures = monitor.getFailures();

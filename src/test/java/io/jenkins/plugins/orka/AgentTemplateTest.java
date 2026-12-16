@@ -17,6 +17,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -378,6 +379,72 @@ public class AgentTemplateTest {
     }
 
     @Test
+    public void when_the_api_rejects_the_emulator_should_wait_past_five_minutes() throws IOException, FormException {
+        AtomicLong now = new AtomicLong(TimeUnit.DAYS.toMillis(1));
+        AgentTemplate agentTemplate = this.getAgentTemplate();
+        agentTemplate.setClock(now::get);
+        agentTemplate.setEmulators(Collections.singletonList(new AndroidEmulatorTemplate("missing")));
+        OrkaCloud cloud = this.getCloud();
+        EmulatorDeploymentResponse failure = this.getFailedEmulatorDeployment("config \"missing\" not found", 404);
+        when(cloud.deployEmulator(any(), any(), any(), any(), any(), anyInt())).thenReturn(failure);
+        agentTemplate.setParent(cloud);
+
+        assertEquals(Arrays.asList(1L, 2L, 4L, 8L, 16L), this.failProvisions(agentTemplate, now, 5));
+    }
+
+    @Test
+    public void when_the_emulator_fails_to_start_should_wait_at_most_five_minutes()
+            throws IOException, FormException {
+        AtomicLong now = new AtomicLong(TimeUnit.DAYS.toMillis(1));
+        AgentTemplate agentTemplate = this.getAgentTemplate();
+        agentTemplate.setClock(now::get);
+        agentTemplate.setEmulators(Collections.singletonList(new AndroidEmulatorTemplate("pixel9-api36")));
+        OrkaCloud cloud = this.getCloud();
+        EmulatorDeploymentResponse failure = this.getFailedEmulatorDeployment(
+                "Internal error occurred: 0/3 nodes are available", 500);
+        when(cloud.deployEmulator(any(), any(), any(), any(), any(), anyInt())).thenReturn(failure);
+        agentTemplate.setParent(cloud);
+
+        assertEquals(Arrays.asList(1L, 2L, 4L, 5L, 5L), this.failProvisions(agentTemplate, now, 5));
+    }
+
+    @Test
+    public void when_the_emulator_timeout_runs_out_should_wait_at_most_five_minutes()
+            throws IOException, FormException {
+        AtomicLong now = new AtomicLong(TimeUnit.DAYS.toMillis(1));
+        AgentTemplate agentTemplate = this.getAgentTemplate();
+        agentTemplate.setClock(now::get);
+        agentTemplate.setEmulatorDeployTimeout(5);
+        agentTemplate.setEmulators(Arrays.asList(new AndroidEmulatorTemplate("first"),
+                new AndroidEmulatorTemplate("second")));
+        OrkaCloud cloud = this.getCloud();
+        when(cloud.deployEmulator(any(), any(), any(), any(), any(), anyInt())).thenAnswer(invocation -> {
+            now.addAndGet(TimeUnit.MINUTES.toMillis(5));
+            return new EmulatorDeploymentResponse(invocation.getArgument(3), "Running", "mini-arm-34",
+                    "192.168.64.1", 15556, null);
+        });
+        agentTemplate.setParent(cloud);
+
+        assertEquals(Arrays.asList(1L, 2L, 4L, 5L, 5L), this.failProvisions(agentTemplate, now, 5));
+    }
+
+    @Test
+    public void when_the_cluster_keeps_dropping_the_key_should_wait_past_five_minutes()
+            throws IOException, FormException {
+        AdbKeyForwarding.setEnabled(true);
+        AtomicLong now = new AtomicLong(TimeUnit.DAYS.toMillis(1));
+        AgentTemplate agentTemplate = this.getAgentTemplate();
+        agentTemplate.setClock(now::get);
+        agentTemplate.setEmulators(Collections.singletonList(new AndroidEmulatorTemplate("pixel9-api36-play")));
+        agentTemplate.setAdbPublicKey(adbPublicKey);
+        OrkaCloud cloud = this.getCloudWithRunningEmulators();
+        when(cloud.getEmulator(any(), any())).thenAnswer(invocation -> this.getEmulatorWithKey(null));
+        agentTemplate.setParent(cloud);
+
+        assertEquals(Arrays.asList(1L, 2L, 4L, 8L), this.failProvisions(agentTemplate, now, 4));
+    }
+
+    @Test
     public void when_vm_deploy_fails_should_not_back_off() throws IOException, FormException {
         AgentTemplate agentTemplate = this.getAgentTemplate();
         agentTemplate.setEmulators(Collections.singletonList(new AndroidEmulatorTemplate("pixel9-api36")));
@@ -396,7 +463,7 @@ public class AgentTemplateTest {
         AgentTemplate agentTemplate = this.getAgentTemplate();
         OrkaCloud cloud = new OrkaCloud("cloud", "credentialsId", "endpoint", "2", 0, false, null,
                 Collections.singletonList(agentTemplate));
-        agentTemplate.getEmulatorBackoff().recordFailure(System.currentTimeMillis(), "no node has capacity");
+        agentTemplate.getEmulatorBackoff().recordFailure(System.currentTimeMillis(), "no node has capacity", true);
 
         assertTrue(cloud.provision(Label.get("label"), 1).isEmpty());
         // Nothing was reserved for the skipped provision.
@@ -409,7 +476,7 @@ public class AgentTemplateTest {
         agentTemplate.setEmulators(Collections.singletonList(new AndroidEmulatorTemplate("pixel9-api36")));
         agentTemplate.setAdbPublicKey(adbPublicKey);
         agentTemplate.setEmulatorDeployTimeout(15);
-        agentTemplate.getEmulatorBackoff().recordFailure(0, "failure");
+        agentTemplate.getEmulatorBackoff().recordFailure(0, "failure", true);
         OrkaCloud cloud = new OrkaCloud("cloud", "credentialsId", "endpoint", null, 0, false, null,
                 Collections.singletonList(agentTemplate));
 
@@ -606,6 +673,19 @@ public class AgentTemplateTest {
         }
     }
 
+    // Fails the provision the given number of times, each as soon as the wait before it is over, and returns the
+    // wait in minutes that followed each failure.
+    private List<Long> failProvisions(AgentTemplate agentTemplate, AtomicLong now, int times) throws FormException {
+        List<Long> waits = new ArrayList<>();
+        for (int i = 0; i < times; i++) {
+            this.provisionExpectingFailure(agentTemplate);
+            long nextAttemptAt = agentTemplate.getEmulatorBackoff().getNextAttemptAt();
+            waits.add(TimeUnit.MILLISECONDS.toMinutes(nextAttemptAt - now.get()));
+            now.set(nextAttemptAt);
+        }
+        return waits;
+    }
+
     private FormValidation checkEmulatorConfig(String value, EmulatorConfigResponse response) throws IOException {
         return this.checkEmulatorConfig(value, null, null, response);
     }
@@ -629,9 +709,13 @@ public class AgentTemplateTest {
     }
 
     private EmulatorDeploymentResponse getFailedEmulatorDeployment(String message) {
+        return this.getFailedEmulatorDeployment(message, 404);
+    }
+
+    private EmulatorDeploymentResponse getFailedEmulatorDeployment(String message, int httpCode) {
         EmulatorDeploymentResponse failure = mock(EmulatorDeploymentResponse.class);
         when(failure.isSuccessful()).thenReturn(false);
-        when(failure.getHttpResponse()).thenReturn(new HttpResponse("{}", 404, false));
+        when(failure.getHttpResponse()).thenReturn(new HttpResponse("{}", httpCode, false));
         when(failure.getMessage()).thenReturn(message);
         return failure;
     }

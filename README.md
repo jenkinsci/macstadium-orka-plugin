@@ -114,7 +114,7 @@ To configure, open the Orka template and fill in the `Android Emulators` section
 
 With emulators, the `Name Prefix` of the template can be at most 51 characters.
 
-If an emulator fails to start, the agent is not created and its VM is deleted. The template then waits before it tries again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A successful deploy, or saving the cloud's configuration, clears the wait. While a template has a failure, `Manage Jenkins` shows it with the reason.
+If an emulator fails to start, the agent is not created and its VM is deleted. The template then waits before it tries again: 1 minute after the first failure, then 2, 4 and so on. The longest wait is 30 minutes when Orka rejects the emulator, for example because its config does not exist, and 5 minutes for any other failure, such as a deploy that times out. A successful deploy, or saving the cloud's configuration, clears the wait. While a template has a failure, `Manage Jenkins` shows it with the reason.
 
 When the agent is terminated, Orka deletes its emulators together with the VM.
 

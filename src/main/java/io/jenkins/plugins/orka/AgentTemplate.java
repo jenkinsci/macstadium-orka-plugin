@@ -450,7 +450,8 @@ public class AgentTemplate implements Describable<AgentTemplate> {
     }
 
     // An emulator failure makes the template wait before it provisions again, so a config that cannot start does
-    // not deploy and delete a VM on every provisioning cycle.
+    // not deploy and delete a VM on every provisioning cycle. A failure that may clear on its own, such as a node
+    // short on capacity, gets a shorter longest wait, so builds do not sit in the queue long after it clears.
     private List<AndroidEmulatorEnvironment.Emulator> deployEmulatorsWithBackoff(String vmName, long startedAt)
             throws IOException {
         if (this.getEmulators().isEmpty()) {
@@ -462,7 +463,8 @@ public class AgentTemplate implements Describable<AgentTemplate> {
             this.getEmulatorBackoff().recordSuccess();
             return deployed;
         } catch (IOException | RuntimeException e) {
-            this.getEmulatorBackoff().recordFailure(startedAt, e.getMessage());
+            boolean permanent = e instanceof EmulatorDeployException && ((EmulatorDeployException) e).isPermanent();
+            this.getEmulatorBackoff().recordFailure(startedAt, e.getMessage(), permanent);
             throw e;
         }
     }
@@ -480,9 +482,9 @@ public class AgentTemplate implements Describable<AgentTemplate> {
         // The last name is the longest, so checking it first fails before any emulator is deployed.
         String lastName = AndroidEmulatorEnvironment.getEmulatorName(vmName, templates.size());
         if (lastName.length() > AndroidEmulatorEnvironment.MAX_NAME_LENGTH) {
-            throw new IOException(String.format(
+            throw new EmulatorDeployException(String.format(
                     "Emulator name %s is longer than %d characters. Shorten the template's name prefix.",
-                    lastName, AndroidEmulatorEnvironment.MAX_NAME_LENGTH));
+                    lastName, AndroidEmulatorEnvironment.MAX_NAME_LENGTH), true);
         }
 
         for (int i = 0; i < templates.size(); i++) {
@@ -491,10 +493,10 @@ public class AgentTemplate implements Describable<AgentTemplate> {
 
             long remainingMillis = deadline - this.currentTimeMillis();
             if (remainingMillis <= 0) {
-                throw new IOException(String.format(
+                throw new EmulatorDeployException(String.format(
                         "The %d minute emulator deploy timeout ran out before emulator %s with config %s for VM %s "
                                 + "could be deployed",
-                        timeoutMinutes, emulatorName, emulatorConfig, vmName));
+                        timeoutMinutes, emulatorName, emulatorConfig, vmName), false);
             }
             // The API takes whole minutes, so a deploy gets the minutes left rounded up. Rounding down would
             // turn a last half minute into zero, which the API reads as its own default.
@@ -508,12 +510,15 @@ public class AgentTemplate implements Describable<AgentTemplate> {
             logger.fine(String.valueOf(response));
 
             if (!response.isSuccessful()) {
-                throw new IOException(String.format("Deploying emulator %s with config %s for VM %s failed with: %s",
-                        emulatorName, emulatorConfig, vmName, Utils.getErrorMessage(response)));
+                throw new EmulatorDeployException(
+                        String.format("Deploying emulator %s with config %s for VM %s failed with: %s", emulatorName,
+                                emulatorConfig, vmName, Utils.getErrorMessage(response)),
+                        EmulatorDeployException.isPermanentStatus(response.getHttpResponse().getCode()));
             }
             if (StringUtils.isBlank(response.getRelayIP()) || response.getRelayPort() == 0) {
-                throw new IOException(String.format("Emulator %s for VM %s is running but has no ADB relay address",
-                        response.getName(), vmName));
+                throw new EmulatorDeployException(String.format(
+                        "Emulator %s for VM %s is running but has no ADB relay address", response.getName(), vmName),
+                        false);
             }
             if (key != null) {
                 this.verifyAdbPublicKey(response.getName(), vmName);
@@ -531,12 +536,16 @@ public class AgentTemplate implements Describable<AgentTemplate> {
     private void verifyAdbPublicKey(String emulatorName, String vmName) throws IOException {
         EmulatorDeploymentResponse emulator = this.parent.getEmulator(this.namespace, emulatorName);
         if (!emulator.isSuccessful()) {
-            throw new IOException(String.format("Reading back emulator %s for VM %s failed with: %s", emulatorName,
-                    vmName, Utils.getErrorMessage(emulator)));
+            throw new EmulatorDeployException(
+                    String.format("Reading back emulator %s for VM %s failed with: %s", emulatorName, vmName,
+                            Utils.getErrorMessage(emulator)),
+                    EmulatorDeployException.isPermanentStatus(emulator.getHttpResponse().getCode()));
         }
         if (StringUtils.isBlank(emulator.getAdbPublicKey())) {
-            throw new IOException(String.format("Emulator %s for VM %s did not keep the template's ADB public key. %s",
-                    emulatorName, vmName, AndroidEmulatorEnvironment.ADB_KEY_UNSUPPORTED));
+            throw new EmulatorDeployException(
+                    String.format("Emulator %s for VM %s did not keep the template's ADB public key. %s",
+                            emulatorName, vmName, AndroidEmulatorEnvironment.ADB_KEY_UNSUPPORTED),
+                    true);
         }
     }
 
