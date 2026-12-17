@@ -128,6 +128,7 @@ public class OrkaProvisionedAgent extends AbstractCloudSlave {
     protected void _terminate(TaskListener listener) throws IOException, InterruptedException {
         logger.info("Terminating agent. VM id: " + this.vmId);
 
+        // The VM owns its Android emulators, so Orka deletes them with it.
         this.getCloud().deleteVM(this.vmId, this.namespace);
     }
 

@@ -1,0 +1,29 @@
+<?jelly escape-by-default='true'?>
+<j:jelly xmlns:j="jelly:core" xmlns:i="jelly:fmt">
+  <div class="alert alert-warning">
+    <form method="post" action="${rootURL}/${it.url}/disable" style="float: right;">
+      <input type="submit" value="${%Dismiss}"/>
+    </form>
+    <b>${%Orka could not deploy Android emulators for these agent templates.}</b>
+    ${%No agent is created while a template waits to retry. The wait doubles after each failure, up to 30 minutes, and saving the cloud's configuration clears it.}
+    <ul>
+      <j:forEach var="failure" items="${it.failures}">
+        <li>
+          ${%Cloud} <b>${failure.cloudName}</b>, ${%label} <b>${failure.label}</b>:
+          ${failure.message}
+          <br/>
+          ${%Failed at} <i:formatDate value="${failure.failedAt}" type="both" dateStyle="medium" timeStyle="medium"/>
+          (${%failures in a row}: ${failure.count}).
+          <j:choose>
+            <j:when test="${failure.backingOff}">
+              ${%Next attempt after} <i:formatDate value="${failure.nextAttemptAt}" type="both" dateStyle="medium" timeStyle="medium"/>.
+            </j:when>
+            <j:otherwise>
+              ${%The next build that needs this label will try again.}
+            </j:otherwise>
+          </j:choose>
+        </li>
+      </j:forEach>
+    </ul>
+  </div>
+</j:jelly>

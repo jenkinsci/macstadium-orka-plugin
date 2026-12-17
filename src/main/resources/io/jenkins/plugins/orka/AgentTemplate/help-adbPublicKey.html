@@ -1,0 +1,15 @@
+<div>
+  (Optional) The adb public key every emulator of this template trusts. Required for <code>google_apis_playstore</code> images, which refuse adb from unknown keys. Other image types ignore it.
+  <p>Use one key pair per template:</p>
+  <ol>
+    <li>Run <code>adb keygen adbkey</code>. It writes the private key to <code>adbkey</code> and the public key to <code>adbkey.pub</code>.</li>
+    <li>Paste the contents of <code>adbkey.pub</code> here.</li>
+    <li>Add <code>adbkey</code> to Jenkins as a <b>Secret file</b> credential.</li>
+    <li>In the build, bind the credential to <code>ADB_VENDOR_KEYS</code> before the first adb command:</li>
+  </ol>
+  <pre>withCredentials([file(credentialsId: 'my-adb-key', variable: 'ADB_VENDOR_KEYS')]) {
+  sh 'adb connect "$ORKA_EMULATOR_ADB"'
+}</pre>
+  <p>If the two halves do not match, adb in the build reports the emulator as <code>unauthorized</code>. To rotate the key, replace this field and the credential together. Agents that are already running keep the old key.</p>
+  <p>The cluster must run an Orka release with ADB key support. On an older cluster, provisioning fails and says so.</p>
+</div>
