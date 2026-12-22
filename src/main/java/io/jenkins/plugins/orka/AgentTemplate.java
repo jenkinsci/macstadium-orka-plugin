@@ -302,6 +302,10 @@ public class AgentTemplate implements Describable<AgentTemplate> {
         return Label.parse(this.getLabelString());
     }
 
+    public String getNamespace() {
+        return this.namespace;
+    }
+
     public String getNamePrefix() {
         return this.namePrefix;
     }
