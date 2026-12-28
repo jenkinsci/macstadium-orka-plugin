@@ -206,10 +206,10 @@ class Jenkins {
         return response.text();
     }
 
-    // Queues a build, waits for an agent to pick it up and for it to finish, and returns the build.
-    async build(job, { timeout = 15 * 60 * 1000 } = {}) {
+    // Queues a build, waits for an agent to pick it up, and returns the build number.
+    async startBuild(job, { timeout = 15 * 60 * 1000 } = {}) {
         const queueItemPath = await this.queueBuild(job);
-        const number = await waitFor(
+        return waitFor(
             `a build of ${job} to start`,
             async () => {
                 const item = await this.getQueueItem(queueItemPath);
@@ -222,6 +222,18 @@ class Jenkins {
             },
             { timeout },
         );
+    }
+
+    // The name of the agent a build runs on, which a build has shortly after it starts.
+    waitForBuildAgent(job, number) {
+        return waitFor(
+            `build ${number} of ${job} to report its agent`,
+            async () => (await this.getBuild(job, number)).builtOn,
+            { timeout: 60 * 1000, interval: 2000 },
+        );
+    }
+
+    waitForBuild(job, number, { timeout = 15 * 60 * 1000 } = {}) {
         return waitFor(
             `build ${number} of ${job} to finish`,
             async () => {
@@ -230,6 +242,17 @@ class Jenkins {
             },
             { timeout },
         );
+    }
+
+    // Queues a build, waits for it to start and to finish, and returns the build.
+    async build(job, options) {
+        const number = await this.startBuild(job, options);
+        return this.waitForBuild(job, number, options);
+    }
+
+    // The settings an agent got from its template. See lib/groovy/get-agent.groovy.
+    getAgentSettings(name) {
+        return this.script('get-agent', { name });
     }
 
     // The names of all agents. The controller's own node is left out.

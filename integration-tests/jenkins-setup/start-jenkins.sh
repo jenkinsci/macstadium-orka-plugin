@@ -55,7 +55,10 @@ for _ in $(seq 1 $((WAIT_SECONDS / 5))); do
   # The login page answers 200 only once the init scripts have run.
   status=$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$JENKINS_PORT/login" || true)
   if [ "$status" = "200" ]; then
-    if docker logs "$CONTAINER_NAME" 2>&1 | grep --quiet "Created cloud it-orka-cloud"; then
+    # Read the whole log before searching it. Piping it into a grep that stops at the first match fails
+    # under pipefail when grep closes the pipe early.
+    log=$(docker logs "$CONTAINER_NAME" 2>&1)
+    if [[ "$log" == *"Created cloud it-orka-cloud"* ]]; then
       echo "Jenkins is ready."
       exit 0
     fi
@@ -63,7 +66,7 @@ for _ in $(seq 1 $((WAIT_SECONDS / 5))); do
     docker logs --tail 80 "$CONTAINER_NAME" >&2
     exit 1
   fi
-  if ! docker ps --quiet --filter "name=^${CONTAINER_NAME}$" | grep --quiet .; then
+  if [ -z "$(docker ps --quiet --filter "name=^${CONTAINER_NAME}$")" ]; then
     echo "The Jenkins container exited." >&2
     exit 1
   fi
