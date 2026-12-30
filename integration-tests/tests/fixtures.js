@@ -45,20 +45,41 @@ const test = base.test.extend({
             },
         });
 
+        // Every step runs even when an earlier one fails. A step that is skipped here can leave a VM on a
+        // shared cluster, and the Jenkins that could have deleted it is gone when the run ends.
+        const errors = [];
+        const step = async (action) => {
+            try {
+                await action();
+            } catch (e) {
+                errors.push(e);
+            }
+        };
+
         for (const job of jobs) {
-            await jenkins.deleteJob(job);
+            await step(() => jenkins.deleteJob(job));
         }
-        await jenkins.removeTemplate(label);
+        await step(() => jenkins.removeTemplate(label));
+        // A deploy that is still running would add its agent and VM after the checks below. When Jenkins
+        // has stopped answering there is nothing to wait for, and the wait would only run out its timeout.
+        if (errors.length === 0) {
+            await step(() => jenkins.waitForNoPendingLaunches(label));
+        }
 
         // Every case must leave the cluster as it found it. Terminating the agents is how a user gets rid
         // of them, and their VMs and emulators have to go away without further help.
-        await jenkins.deleteAgents(prefix);
-        try {
-            await orka.waitForNoLeftovers(prefix);
-        } catch (e) {
+        await step(() => jenkins.deleteAgents(prefix));
+        await step(() => orka.waitForNoLeftovers(prefix));
+
+        if (errors.length > 0) {
             // Do not leave a shared cluster dirty because a case failed.
-            await orka.deleteLeftovers(prefix);
-            throw e;
+            await step(() => orka.deleteLeftovers(prefix));
+            throw errors.length === 1
+                ? errors[0]
+                : new AggregateError(
+                      errors,
+                      `Cleaning up failed: ${errors.map((e) => e.message).join('; ')}`,
+                  );
         }
     },
 });

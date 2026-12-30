@@ -39,6 +39,17 @@ const freestyleJobXml = (
 </project>
 `;
 
+// Playwright puts the request headers in the message of a failed request. Keep the Jenkins password out of
+// test output and reports.
+const send = async (context, method, url, options) => {
+    try {
+        return await context[method](url, options);
+    } catch (e) {
+        const reason = e.message.split('\n')[0];
+        throw new Error(`${method.toUpperCase()} ${url} failed: ${reason}`);
+    }
+};
+
 // A client for the Jenkins REST API and script console.
 class Jenkins {
     static async create() {
@@ -51,7 +62,7 @@ class Jenkins {
         });
 
         // A crumb is tied to the session it was issued in. The context keeps the session cookie.
-        const response = await context.get('/crumbIssuer/api/json');
+        const response = await send(context, 'get', '/crumbIssuer/api/json');
         if (!response.ok()) {
             throw new Error(
                 `Jenkins at ${config.JENKINS_URL} returned ${response.status()} for a crumb`,
@@ -70,8 +81,12 @@ class Jenkins {
         await this.context.dispose();
     }
 
+    send(method, url, options) {
+        return send(this.context, method, url, options);
+    }
+
     async getJson(url) {
-        const response = await this.context.get(url);
+        const response = await this.send('get', url);
         if (!response.ok()) {
             throw new Error(`GET ${url} returned ${response.status()}`);
         }
@@ -79,7 +94,7 @@ class Jenkins {
     }
 
     async post(url, options = {}) {
-        const response = await this.context.post(url, {
+        const response = await this.send('post', url, {
             ...options,
             headers: { ...this.crumbHeaders, ...(options.headers || {}) },
         });
@@ -156,7 +171,8 @@ class Jenkins {
     }
 
     async deleteJob(name) {
-        const response = await this.context.post(
+        const response = await this.send(
+            'post',
             `/job/${encodeURIComponent(name)}/doDelete`,
             {
                 headers: this.crumbHeaders,
@@ -188,7 +204,7 @@ class Jenkins {
     async cancelQueueItem(queueItemPath) {
         const id = queueItemPath.split('/').filter(Boolean).pop();
         // Jenkins answers 204, or 404 when the item has already left the queue.
-        await this.context.post(`/queue/cancelItem?id=${id}`, {
+        await this.send('post', `/queue/cancelItem?id=${id}`, {
             headers: this.crumbHeaders,
         });
     }
@@ -200,7 +216,8 @@ class Jenkins {
     }
 
     async getConsole(job, number) {
-        const response = await this.context.get(
+        const response = await this.send(
+            'get',
             `/job/${encodeURIComponent(job)}/${number}/consoleText`,
         );
         return response.text();
@@ -255,6 +272,22 @@ class Jenkins {
         return this.script('get-agent', { name });
     }
 
+    // The number of agents the label's provisioner has asked a cloud for that are not agents yet. Such an
+    // agent, and its VM, can show up after a test has finished.
+    async getPendingLaunches(label) {
+        const { pending } = await this.script('pending-launches', { label });
+        return pending;
+    }
+
+    // Waits for the provisioning that is already under way for a label to end, one way or the other.
+    waitForNoPendingLaunches(label, { timeout = 15 * 60 * 1000 } = {}) {
+        return waitFor(
+            `provisioning for label ${label} to end`,
+            async () => (await this.getPendingLaunches(label)) === 0,
+            { timeout },
+        );
+    }
+
     // The names of all agents. The controller's own node is left out.
     async getAgents() {
         const { computer } = await this.getJson(
@@ -267,7 +300,8 @@ class Jenkins {
 
     // Deleting a cloud agent terminates it, which deletes its VM.
     async deleteAgent(name) {
-        const response = await this.context.post(
+        const response = await this.send(
+            'post',
             `/computer/${encodeURIComponent(name)}/doDelete`,
             {
                 headers: this.crumbHeaders,

@@ -88,13 +88,21 @@ test.describe('Orka cloud', () => {
             orka,
             scenario,
         }) => {
-            await scenario.setTemplate({ idleMinutes: 1 });
+            // Jenkins counts an agent that is still connecting as idle. The idle time has to outlast the
+            // VM's boot, SSH and agent start, or the agent is terminated before it runs the build.
+            const idleMinutes = 3;
+            await scenario.setTemplate({ idleMinutes });
             const job = await scenario.createJob(SHORT_COMMAND);
 
             const build = await jenkins.build(job);
             expect(await vmNames(orka)).toContain(build.builtOn);
 
-            await waitForAgentToGo(jenkins, build.builtOn, 5 * 60 * 1000);
+            // The idle time, the once-a-minute retention check, and some slack.
+            await waitForAgentToGo(
+                jenkins,
+                build.builtOn,
+                (idleMinutes + 4) * 60 * 1000,
+            );
             await waitForVmToGo(orka, build.builtOn);
         });
     });
