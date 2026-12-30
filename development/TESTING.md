@@ -19,6 +19,4 @@ mvn test
 
 ## Running Integration Tests Locally
 
-**Note**: These tests are currently deprecated.
-
-Please refer to the [integration tests README](../integration-tests/README.md) for more information.
+The integration tests run real builds on an Orka 3+ cluster, from a Jenkins in Docker with the plugin built from this repository. Please refer to the [integration tests README](../integration-tests/README.md) for more information.

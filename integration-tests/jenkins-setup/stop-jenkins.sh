@@ -1,6 +1,5 @@
 #!/bin/bash
 
-set -eux
+set -euo pipefail
 
-CONTAINER_NAME=it-jenkins
-docker container stop $CONTAINER_NAME
+docker rm --force it-jenkins >/dev/null 2>&1 || true

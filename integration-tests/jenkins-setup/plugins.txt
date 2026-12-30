@@ -1,2 +1,5 @@
-ssh-slaves:latest
-macstadium-orka:latest
+credentials
+plain-credentials
+credentials-binding
+ssh-slaves
+trilead-api
